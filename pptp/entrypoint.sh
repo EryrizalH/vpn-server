@@ -22,5 +22,18 @@ ln -sf /var/run/vpn/active_ppp_users.txt /var/run/active_ppp_users.txt 2>/dev/nu
 echo "0" > /var/run/radius.seq
 chmod 666 /var/run/radius.seq
 
+# Containers do not run cron/systemd, so invoke size-based rotation explicitly.
+mkdir -p /var/lib/logrotate
+rotate_ppp_log() {
+    logrotate --state /var/lib/logrotate/ppp.status /etc/logrotate.d/ppp || \
+        echo "[logrotate] Failed to rotate PPP log" >&2
+}
+rotate_ppp_log
+(
+    while sleep 60; do
+        rotate_ppp_log
+    done
+) &
+
 echo "Starting PPTP Server..."
 exec pptpd --fg

@@ -16,6 +16,12 @@ NC='\033[0m' # No Color
 
 DEFAULT_INSTALL_DIR="/opt/vpn-server"
 SCRIPT_SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VPN_LOG_DIR="/var/log/vpn-server"
+VPN_LOGROTATE_CONFIG_DIR="/etc/vpn-server"
+VPN_LOGROTATE_STATE_DIR="/var/lib/vpn-server"
+SYSTEMD_UNIT_DIR="/etc/systemd/system"
+WATCHDOG_LOG_LINK="/var/log/vpn-watchdog.log"
+CLI_LINK="/usr/local/bin/vpn-cli"
 
 # Function: Display Banner
 show_banner() {
@@ -66,6 +72,7 @@ install_dependencies() {
         python3 \
         python3-pip \
         python3-rich \
+        logrotate \
         ufw
 
     # Install Docker if not present
@@ -200,14 +207,105 @@ EOF
     chmod 600 "$target_dir/l2tp/servers" "$target_dir/pptp/servers"
     chmod +x "$target_dir/vpn_cli.py"
 
-    # Setup shared runtime directory for active sessions & auto-kick watchdog
+    echo -e "${GREEN}[✔] Konfigurasi RADIUS berhasil dibuat.${NC}"
+}
+
+# Function: Stop writers before migrating logs or removing their configuration.
+stop_vpn_services() {
+    local unit
+    for unit in vpn-logrotate.timer vpn-logrotate.service vpn-watchdog.service vpn-api.service; do
+        if systemctl cat "$unit" >/dev/null 2>&1; then
+            systemctl stop "$unit"
+        fi
+    done
+}
+
+# Function: Retain only the last 10 MiB without copying a potentially huge log.
+# Call only while both containers and the host watchdog are stopped.
+trim_legacy_watchdog_log() {
+    python3 - "$1/run/vpn-watchdog.log" <<'PY'
+import os
+import sys
+
+limit = 10 * 1024 * 1024
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOFOLLOW)
+with os.fdopen(fd, "r+b") as log:
+    previous_size = os.fstat(log.fileno()).st_size
+    if previous_size > limit:
+        log.seek(-limit, os.SEEK_END)
+        recent = log.read(limit)
+        log.seek(0)
+        log.write(recent)
+        log.truncate()
+        print(f"[*] Log watchdog lama dipangkas: {previous_size} byte -> {limit} byte terakhir.")
+PY
+}
+
+# Function: Configure only VPN-owned logs, independently of system logrotate.
+setup_log_rotation() {
+    local target_dir="$1"
+    install -d -m 755 "$VPN_LOG_DIR" "$VPN_LOGROTATE_CONFIG_DIR" "$VPN_LOGROTATE_STATE_DIR"
+    mkdir -p "$SYSTEMD_UNIT_DIR"
     mkdir -p "$target_dir/run"
     touch "$target_dir/run/active_ppp_users.txt" "$target_dir/run/vpn-watchdog.log"
-    chmod -R 777 "$target_dir/run"
-    rm -f /var/log/vpn-watchdog.log
-    ln -sf "$target_dir/run/vpn-watchdog.log" /var/log/vpn-watchdog.log
+    chmod 777 "$target_dir/run"
+    chmod 666 "$target_dir/run/active_ppp_users.txt" "$target_dir/run/vpn-watchdog.log"
+    ln -sf "$target_dir/run/vpn-watchdog.log" "$WATCHDOG_LOG_LINK"
+    touch "$VPN_LOG_DIR/api.log" "$VPN_LOG_DIR/watchdog-service.log"
+    chmod 640 "$VPN_LOG_DIR/api.log" "$VPN_LOG_DIR/watchdog-service.log"
 
-    echo -e "${GREEN}[✔] Konfigurasi RADIUS & runtime directory berhasil dibuat.${NC}"
+    cat <<EOF > "$VPN_LOGROTATE_CONFIG_DIR/logrotate.conf"
+"$target_dir/run/vpn-watchdog.log" "$VPN_LOG_DIR/api.log" "$VPN_LOG_DIR/watchdog-service.log" {
+    size 10M
+    rotate 2
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su root root
+}
+EOF
+    chmod 600 "$VPN_LOGROTATE_CONFIG_DIR/logrotate.conf"
+
+    cat <<EOF > "$SYSTEMD_UNIT_DIR/vpn-logrotate.service"
+[Unit]
+Description=Rotate VPN watchdog and service logs
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/logrotate --state "$VPN_LOGROTATE_STATE_DIR/logrotate.status" "$VPN_LOGROTATE_CONFIG_DIR/logrotate.conf"
+EOF
+
+    cat <<EOF > "$SYSTEMD_UNIT_DIR/vpn-logrotate.timer"
+[Unit]
+Description=Check VPN log sizes every minute
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=1s
+Unit=vpn-logrotate.service
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+enable_log_rotation() {
+    systemctl daemon-reload
+    systemctl enable vpn-logrotate.timer
+    systemctl restart vpn-logrotate.timer
+    systemctl start vpn-logrotate.service
+    echo -e "${GREEN}[✔] Rotasi log VPN aktif: 10 MiB, 2 arsip, pemeriksaan setiap 60 detik.${NC}"
+}
+
+remove_log_rotation() {
+    systemctl disable vpn-logrotate.timer 2>/dev/null || true
+    rm -f "$SYSTEMD_UNIT_DIR/vpn-logrotate.timer" "$SYSTEMD_UNIT_DIR/vpn-logrotate.service"
+    rm -f "$VPN_LOGROTATE_CONFIG_DIR/logrotate.conf" "$VPN_LOGROTATE_STATE_DIR/logrotate.status" "$VPN_LOGROTATE_STATE_DIR/logrotate.status.tmp"
+    rm -f "$VPN_LOG_DIR"/api.log{,.1,.2,.1.gz,.2.gz} "$VPN_LOG_DIR"/watchdog-service.log{,.1,.2,.1.gz,.2.gz}
+    rmdir "$VPN_LOG_DIR" "$VPN_LOGROTATE_CONFIG_DIR" "$VPN_LOGROTATE_STATE_DIR" 2>/dev/null || true
 }
 
 # Function: Start Docker Containers
@@ -215,9 +313,21 @@ start_containers() {
     local target_dir="$1"
     echo -e "\n${YELLOW}[5/6] Membangun dan menjalankan kontainer Docker VPN...${NC}"
     
+    # Rebuild/update also needs logrotate on hosts installed by older versions.
+    if ! command -v logrotate >/dev/null 2>&1; then
+        apt-get update -y
+        apt-get install -y logrotate
+    fi
+
     cd "$target_dir"
-    docker compose down --remove-orphans 2>/dev/null || true
-    docker compose up -d --build
+    # Finish the build before interrupting any existing VPN sessions.
+    docker compose build
+    stop_vpn_services
+    docker compose stop pptp-vpn l2tp-vpn
+    setup_log_rotation "$target_dir"
+    trim_legacy_watchdog_log "$target_dir"
+    logrotate --state "$VPN_LOGROTATE_STATE_DIR/logrotate.status" "$VPN_LOGROTATE_CONFIG_DIR/logrotate.conf"
+    docker compose up -d --no-build --force-recreate --remove-orphans
 
     echo -e "${GREEN}[✔] Kontainer Docker PPTP & L2TP berhasil berjalan.${NC}"
 }
@@ -227,9 +337,9 @@ setup_cli() {
     local target_dir="$1"
     echo -e "\n${YELLOW}[6/6] Menyiapkan CLI Symlink '/usr/local/bin/vpn-cli'...${NC}"
 
-    rm -f /usr/local/bin/vpn-cli
-    ln -s "$target_dir/vpn_cli.py" /usr/local/bin/vpn-cli
-    chmod +x /usr/local/bin/vpn-cli
+    rm -f "$CLI_LINK"
+    ln -s "$target_dir/vpn_cli.py" "$CLI_LINK"
+    chmod +x "$CLI_LINK"
 
     echo -e "${GREEN}[✔] CLI 'vpn-cli' berhasil di-link ke /usr/local/bin/vpn-cli.${NC}"
 }
@@ -239,7 +349,7 @@ setup_watchdog_service() {
     local target_dir="$1"
     echo -e "\n${YELLOW}[*] Menyiapkan Systemd Service Auto-Kick Watchdog (vpn-watchdog.service)...${NC}"
 
-    cat <<EOF > /etc/systemd/system/vpn-watchdog.service
+    cat <<EOF > "$SYSTEMD_UNIT_DIR/vpn-watchdog.service"
 [Unit]
 Description=VPN Duplicate & Stuck Session Auto-Kick Watchdog
 After=docker.service
@@ -248,18 +358,19 @@ Requires=docker.service
 [Service]
 Type=simple
 WorkingDirectory=$target_dir
-ExecStart=/usr/local/bin/vpn-cli watchdog --interval 10
+ExecStart="$CLI_LINK" watchdog --interval 10
 Restart=always
 RestartSec=5
-StandardOutput=journal
-StandardError=journal
+StandardOutput=append:$VPN_LOG_DIR/watchdog-service.log
+StandardError=inherit
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable --now vpn-watchdog.service 2>/dev/null || true
+    systemctl enable vpn-watchdog.service
+    systemctl restart vpn-watchdog.service
     echo -e "${GREEN}[✔] Service 'vpn-watchdog.service' berhasil diaktifkan & berjalan otomatis di background.${NC}"
 }
 
@@ -268,7 +379,7 @@ setup_api_service() {
     local target_dir="$1"
     echo -e "\n${YELLOW}[*] Menyiapkan Systemd Service REST API Gateway (vpn-api.service)...${NC}"
 
-    cat <<EOF > /etc/systemd/system/vpn-api.service
+    cat <<EOF > "$SYSTEMD_UNIT_DIR/vpn-api.service"
 [Unit]
 Description=VPN REST API Server for CRM Integration
 After=network.target docker.service
@@ -277,18 +388,19 @@ Requires=docker.service
 [Service]
 Type=simple
 WorkingDirectory=$target_dir
-ExecStart=/usr/local/bin/vpn-cli api
+ExecStart="$CLI_LINK" api
 Restart=always
 RestartSec=5
-StandardOutput=journal
-StandardError=journal
+StandardOutput=append:$VPN_LOG_DIR/api.log
+StandardError=inherit
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable --now vpn-api.service 2>/dev/null || true
+    systemctl enable vpn-api.service
+    systemctl restart vpn-api.service
     echo -e "${GREEN}[✔] Service 'vpn-api.service' (Port 6155) berhasil diaktifkan & berjalan otomatis di background.${NC}"
 }
 
@@ -347,6 +459,7 @@ run_installation() {
     setup_cli "$INSTALL_DIR"
     setup_watchdog_service "$INSTALL_DIR"
     setup_api_service "$INSTALL_DIR"
+    enable_log_rotation
 
     echo -e "\n${GREEN}${BOLD}=================================================================${NC}"
     echo -e "${GREEN}${BOLD}   🎉 INSTALASI VPN SERVER BERHASIL DISELESAIKAN!               ${NC}"
@@ -375,10 +488,11 @@ rebuild_containers() {
     fi
 
     echo -e "${YELLOW}[*] Melakukan Update & Rebuild Container Docker...${NC}"
-    cd "$target_dir"
-    docker compose up -d --build
+    start_containers "$target_dir"
+    setup_cli "$target_dir"
     setup_watchdog_service "$target_dir"
     setup_api_service "$target_dir"
+    enable_log_rotation
     echo -e "${GREEN}[✔] Rebuild selesai! Container, Watchdog & API telah diperbarui dan berjalan otomatis di background.${NC}"
 }
 
@@ -388,6 +502,8 @@ uninstall_vpn() {
     echo -e "${RED}${BOLD}--- UNINSTALL VPN SERVER ---${NC}"
     read -p "Apakah Anda yakin ingin menghapus VPN Server & semua konfigurasinya dari $target_dir? (y/n): " CONFIRM
     if [[ "$CONFIRM" == "y" || "$CONFIRM" == "Y" ]]; then
+        stop_vpn_services
+        remove_log_rotation
         echo -e "${YELLOW}[*] Menghentikan container Docker...${NC}"
         if [ -d "$target_dir" ]; then
             cd "$target_dir" && docker compose down -v --rmi all 2>/dev/null || true
@@ -396,15 +512,15 @@ uninstall_vpn() {
         echo -e "${YELLOW}[*] Menghentikan dan menghapus API & watchdog service...${NC}"
         systemctl stop vpn-api.service 2>/dev/null || true
         systemctl disable vpn-api.service 2>/dev/null || true
-        rm -f /etc/systemd/system/vpn-api.service
+        rm -f "$SYSTEMD_UNIT_DIR/vpn-api.service"
         systemctl stop vpn-watchdog.service 2>/dev/null || true
         systemctl disable vpn-watchdog.service 2>/dev/null || true
-        rm -f /etc/systemd/system/vpn-watchdog.service
-        rm -f /var/log/vpn-watchdog.log
+        rm -f "$SYSTEMD_UNIT_DIR/vpn-watchdog.service"
+        rm -f "$WATCHDOG_LOG_LINK"
         systemctl daemon-reload 2>/dev/null || true
 
         echo -e "${YELLOW}[*] Menghapus symlink CLI & file instalasi...${NC}"
-        rm -f /usr/local/bin/vpn-cli
+        rm -f "$CLI_LINK"
         rm -rf "$target_dir"
         
         echo -e "${GREEN}[✔] Uninstall selesai! VPN Server berhasil dihapus dari sistem.${NC}"
@@ -412,6 +528,11 @@ uninstall_vpn() {
         echo -e "${YELLOW}Uninstall dibatalkan.${NC}"
     fi
 }
+
+# Allow tests/tools to load functions without running the installation wizard.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
 
 # MAIN ENTRY POINT
 if [ -d "$DEFAULT_INSTALL_DIR" ] && [ -f "$DEFAULT_INSTALL_DIR/.env" ]; then

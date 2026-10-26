@@ -160,6 +160,57 @@ curl -s -X POST -H "Authorization: Bearer <API_KEY>" \
 
 ---
 
+## 📜 Batas dan Rotasi Log
+
+Seluruh log aplikasi VPN menggunakan ambang **10 MiB** dengan **tiga generasi** per sumber: satu berkas aktif dan dua arsip. Log PPP dan log host dikompresi setelah satu putaran; Docker menggunakan rotasi bawaan `json-file` (`max-size: 10m`, `max-file: 3`).
+
+| Sumber | Lokasi | Pemeriksaan rotasi |
+| :--- | :--- | :--- |
+| PPP PPTP / L2TP | `/var/log/ppp.log` di masing-masing container | Saat startup dan setiap 60 detik di container |
+| Riwayat login PPTP | `/var/log/wtmp` di container PPTP | Saat startup dan setiap 60 detik di container |
+| Event watchdog / kick-on-connect | `<VPN_DIR>/run/vpn-watchdog.log`, alias `/var/log/vpn-watchdog.log` | Timer host setiap 60 detik |
+| Keluaran REST API | `/var/log/vpn-server/api.log` | Timer host setiap 60 detik |
+| Keluaran service watchdog | `/var/log/vpn-server/watchdog-service.log` | Timer host setiap 60 detik |
+| Stdout/stderr container | Dikelola Docker | Otomatis oleh Docker |
+
+Rotasi PPP berjalan langsung dari entrypoint karena container tidak menjalankan cron/systemd. Di host, installer memasang `vpn-logrotate.timer`, konfigurasi `/etc/vpn-server/logrotate.conf`, dan state `/var/lib/vpn-server/logrotate.status`. Konfigurasi ini terpisah dari rotasi log sistem.
+
+### Menerapkan ke instalasi yang sudah ada
+
+Untuk instalasi default:
+
+```bash
+cd /opt/vpn-server
+git pull
+sudo bash install.sh
+# Pilih [2] Update & Rebuild Docker Containers
+```
+
+Installer menyelesaikan build terlebih dahulu, kemudian menghentikan sementara service dan container VPN. Log watchdog lama yang lebih besar dari 10 MiB dipangkas di tempat dengan mempertahankan 10 MiB terakhir. Container dibuat ulang agar batas log Docker berlaku; log PPP dan log Docker container lama ikut hilang saat container diganti. **Sesi VPN terputus sementara dan perlu tersambung kembali.** Update juga memasang logrotate di host jika belum tersedia, lalu mengaktifkan ulang service dan timer.
+
+Keluaran API dan service watchdog berikutnya masuk ke berkas pada tabel, menggantikan stdout/stderr aplikasi di journal. Journal lama tetap mengikuti retensi host. Kebijakan journal dan log aplikasi lain tidak diubah.
+
+### Membaca log dan memeriksa rotasi
+
+```bash
+vpn-cli logs -s l2tp
+vpn-cli logs -s pptp
+vpn-cli logs -s watchdog
+sudo tail -f /var/log/vpn-server/api.log
+sudo tail -f /var/log/vpn-server/watchdog-service.log
+
+systemctl status vpn-logrotate.timer
+sudo systemctl start vpn-logrotate.service
+journalctl -u vpn-logrotate.service -n 30 --no-pager
+docker inspect --format '{{json .HostConfig.LogConfig}}' pptp-server l2tp-server
+```
+
+Angka 10 MiB adalah ambang rotasi, sehingga berkas PPP/host dapat melewatinya selama jeda pemeriksaan 60 detik. `copytruncate` menjaga berkas tetap terbuka bagi penulis dan perintah tail, tetapi sedikit entri bisa hilang di sela penyalinan dan pemangkasan. Mode debug PPP tetap aktif untuk mendukung pencarian username cadangan. Uninstall menghapus timer, konfigurasi, state, dan berkas log host milik VPN.
+
+Pengujian rotasi dan alur installer dapat dijalankan di Linux dengan `sudo python3 tests/test_logging.py`. Pengujian menggunakan direktori sementara serta pengganti perintah Docker/systemctl; tidak mengubah service host.
+
+---
+
 ## 📄 Lisensi
 
 MIT License.

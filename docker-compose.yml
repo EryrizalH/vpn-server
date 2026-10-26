@@ -3,6 +3,11 @@ services:
     build: ./pptp
     container_name: pptp-server
     restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     network_mode: host
     pid: host
     cap_add:
@@ -17,6 +22,11 @@ services:
     build: ./l2tp
     container_name: l2tp-server
     restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     network_mode: host
     pid: host
     cap_add:

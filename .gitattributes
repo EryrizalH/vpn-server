@@ -1,0 +1,2 @@
+*.sh text eol=lf
+**/logrotate-ppp text eol=lf
