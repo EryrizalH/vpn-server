@@ -7,6 +7,9 @@ RUN apt-get update && apt-get install -y \
     ppp \
     freeradius-utils \
     iptables \
+    nftables \
+    conntrack \
+    util-linux \
     iproute2 \
     procps \
     logrotate \

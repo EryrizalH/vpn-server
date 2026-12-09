@@ -13,6 +13,10 @@ sys.path.insert(0, BASE_DIR)
 
 def test_entrypoint_scripts():
     print("[*] Testing entrypoint.sh scripts (PPTP & L2TP)...")
+    with open(os.path.join(BASE_DIR, "docker-compose.yml")) as f:
+        compose = f.read()
+    assert compose.count("./vpn-firewall.sh:/usr/local/lib/vpn-firewall.sh:ro") == 2
+
     for proto in ["pptp", "l2tp"]:
         entrypoint_path = os.path.join(BASE_DIR, proto, "entrypoint.sh")
         assert os.path.isfile(entrypoint_path), f"File {entrypoint_path} does not exist"
@@ -20,30 +24,18 @@ def test_entrypoint_scripts():
         with open(entrypoint_path, "r") as f:
             content = f.read()
 
-        # 1. Ensure hardcoded -o eth0 is removed from NAT rule
-        assert "-o eth0 -j MASQUERADE" not in content, (
-            f"Hardcoded '-o eth0' still found in {proto}/entrypoint.sh"
-        )
+        assert "bash /usr/local/lib/vpn-firewall.sh apply /etc/ppp/vpn_egress.conf /var/run/vpn" in content
 
-        # 2. Ensure universal ! -o ppp+ MASQUERADE exists
-        assert "! -o ppp+ -j MASQUERADE" in content, (
-            f"Universal '! -o ppp+ -j MASQUERADE' missing in {proto}/entrypoint.sh"
-        )
+    with open(os.path.join(BASE_DIR, "vpn-firewall.sh")) as f:
+        firewall = f.read()
+    assert "-o eth0 -j MASQUERADE" not in firewall
+    assert "! -o ppp+ -j MASQUERADE" in firewall
+    assert "write_missing_forward_rule -i ppp+ -j ACCEPT" in firewall
+    assert "write_missing_forward_rule -o ppp+ -j ACCEPT" in firewall
+    assert "conntrack --ctstate RELATED,ESTABLISHED" in firewall
+    assert "-I FORWARD 1 -i ppp+ -j $chain" in firewall
 
-        # 3. Ensure top-of-chain insert (-I FORWARD 1) is used instead of append (-A FORWARD)
-        assert "-I FORWARD 1 -i ppp+ -j ACCEPT" in content, (
-            f"Top-of-chain insert for '-i ppp+' missing in {proto}/entrypoint.sh"
-        )
-        assert "-I FORWARD 1 -o ppp+ -j ACCEPT" in content, (
-            f"Top-of-chain insert for '-o ppp+' missing in {proto}/entrypoint.sh"
-        )
-
-        # 4. Ensure conntrack stateful rule exists
-        assert "conntrack --ctstate RELATED,ESTABLISHED" in content, (
-            f"Conntrack stateful rule missing in {proto}/entrypoint.sh"
-        )
-
-    print("  ✔ Both PPTP and L2TP entrypoint.sh have universal NAT & top-of-chain forwarding.")
+    print("  ✔ Both entrypoints use the shared VPN NAT, forwarding, and egress rules.")
 
 
 def test_install_script_ufw_config():

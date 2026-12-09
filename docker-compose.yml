@@ -16,6 +16,8 @@ services:
       - /dev/ppp:/dev/ppp
     volumes:
       - ./bandwidth_limits.conf:/etc/ppp/bandwidth_limits.conf:ro
+      - ./vpn_egress.conf:/etc/ppp/vpn_egress.conf:ro
+      - ./vpn-firewall.sh:/usr/local/lib/vpn-firewall.sh:ro
       - ./run:/var/run/vpn
 
   l2tp-vpn:
@@ -36,5 +38,7 @@ services:
       - /dev/ppp:/dev/ppp
     volumes:
       - ./bandwidth_limits.conf:/etc/ppp/bandwidth_limits.conf:ro
+      - ./vpn_egress.conf:/etc/ppp/vpn_egress.conf:ro
+      - ./vpn-firewall.sh:/usr/local/lib/vpn-firewall.sh:ro
       - ./run:/var/run/vpn
 

@@ -70,6 +70,9 @@ vpn-cli kick <username_atau_ip>
 # Jalankan Uji Diagnostik Server & RADIUS
 vpn-cli diag
 
+# Lihat conntrack, koneksi per klien, dan penghitung drop firewall
+vpn-cli flood
+
 # Tail Log PPP Real-Time
 vpn-cli logs -s l2tp
 
@@ -159,6 +162,21 @@ curl -s -X POST -H "Authorization: Bearer <API_KEY>" \
 ```
 
 ---
+
+## Pemantauan dan batas koneksi VPN
+
+Installer memuat modul Netfilter dan menerapkan setelan conntrack untuk seluruh host. Firewall IPv4 VPN memblokir paket ke alamat VPN yang jatuh ke rute publik sebelum conntrack. Chain `VPN-EGRESS-GUARD` juga memblokir tujuan privat dan port NetBIOS/SMB yang diteruskan dari PPP ke antarmuka non-PPP, termasuk rute privat non-PPP. Periksa kapasitas RAM dan rute privat VPS sebelum menerapkan perubahan. Klien yang sama-sama online dapat berkomunikasi melalui PPP.
+
+Jalankan `vpn-cli flood` pada jam sibuk untuk melihat pemakaian tabel, koneksi per klien, dan penghitung paket. Selisih penghitung `Paket NEW` antar pembacaan dibagi selang waktu menunjukkan laju paket `NEW` VPN. Watchdog mencatat `[FLOOD-ALERT]` saat kapasitas mencapai 80% atau penghitung drop bertambah, dengan jeda setidaknya 60 detik antar peringatan. Peringatan flood hanya dicatat.
+
+Setelah beban normal terukur, isi `VPN_EGRESS_TOTAL_LIMIT` di `vpn_egress.conf` dengan batas gabungan yang menyisakan ruang bagi layanan host. Periksa batas per IP (`300` koneksi, `30` paket `NEW` per detik, burst `60`), lalu ubah `VPN_EGRESS_LIMITS=1`. Terapkan aturan pada host tanpa restart kontainer dari direktori instalasi.
+
+```bash
+sudo bash ./vpn-firewall.sh apply ./vpn_egress.conf ./run
+vpn-cli diag
+```
+
+Untuk kembali ke mode observasi, setel `VPN_EGRESS_LIMITS=0` dan terapkan ulang aturan.
 
 ## 📜 Batas dan Rotasi Log
 

@@ -19,6 +19,8 @@ SCRIPT_SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VPN_LOG_DIR="/var/log/vpn-server"
 VPN_LOGROTATE_CONFIG_DIR="/etc/vpn-server"
 VPN_LOGROTATE_STATE_DIR="/var/lib/vpn-server"
+VPN_SYSCTL_CONFIG="/etc/sysctl.d/99-vpn.conf"
+VPN_MODULES_CONFIG="/etc/modules-load.d/vpn-conntrack.conf"
 SYSTEMD_UNIT_DIR="/etc/systemd/system"
 WATCHDOG_LOG_LINK="/var/log/vpn-watchdog.log"
 CLI_LINK="/usr/local/bin/vpn-cli"
@@ -68,6 +70,9 @@ install_dependencies() {
         gnupg \
         lsb-release \
         iptables \
+        nftables \
+        conntrack \
+        util-linux \
         net-tools \
         python3 \
         python3-pip \
@@ -94,12 +99,6 @@ install_dependencies() {
 # Function: Configure System Kernel & Firewall
 configure_host() {
     echo -e "\n${YELLOW}[2/6] Mengonfigurasi Sysctl, Kernel Modules & Firewall...${NC}"
-
-    # Enable IPv4 Forwarding
-    cat <<EOF > /etc/sysctl.d/99-vpn.conf
-net.ipv4.ip_forward = 1
-EOF
-    sysctl -p /etc/sysctl.d/99-vpn.conf >/dev/null 2>&1 || true
 
     # Load required kernel modules
     for mod in ppp_generic ppp_mppe ip_gre ip_tables; do
@@ -134,6 +133,26 @@ EOF
     fi
 
     echo -e "${GREEN}[✔] Konfigurasi Host & Kernel selesai.${NC}"
+}
+
+configure_vpn_kernel() {
+    local mod
+    local modules=(nf_conntrack nf_conntrack_netlink xt_connlimit xt_hashlimit)
+    for mod in "${modules[@]}"; do
+        if ! modprobe "$mod" && [[ ! -d /sys/module/$mod ]]; then
+            echo "Modul kernel $mod tidak tersedia." >&2
+            return 1
+        fi
+    done
+
+    printf '%s\n' "${modules[@]}" > "$VPN_MODULES_CONFIG"
+    cat > "$VPN_SYSCTL_CONFIG" <<'EOF'
+net.ipv4.ip_forward = 1
+net.netfilter.nf_conntrack_max = 65536
+net.netfilter.nf_conntrack_tcp_timeout_syn_sent = 30
+net.netfilter.nf_conntrack_tcp_timeout_unacknowledged = 60
+EOF
+    sysctl -p "$VPN_SYSCTL_CONFIG"
 }
 
 # Function: Deploy Configuration & Files
@@ -313,15 +332,21 @@ start_containers() {
     local target_dir="$1"
     echo -e "\n${YELLOW}[5/6] Membangun dan menjalankan kontainer Docker VPN...${NC}"
     
-    # Rebuild/update also needs logrotate on hosts installed by older versions.
-    if ! command -v logrotate >/dev/null 2>&1; then
+    local -a missing_packages=()
+    command -v logrotate >/dev/null || missing_packages+=(logrotate)
+    command -v nft >/dev/null || missing_packages+=(nftables)
+    command -v conntrack >/dev/null || missing_packages+=(conntrack)
+    command -v iptables-nft >/dev/null || missing_packages+=(iptables)
+    command -v flock >/dev/null || missing_packages+=(util-linux)
+    if (( ${#missing_packages[@]} )); then
         apt-get update -y
-        apt-get install -y logrotate
+        apt-get install -y "${missing_packages[@]}"
     fi
 
     cd "$target_dir"
     # Finish the build before interrupting any existing VPN sessions.
     docker compose build
+    configure_vpn_kernel
     stop_vpn_services
     docker compose stop pptp-vpn l2tp-vpn
     setup_log_rotation "$target_dir"
@@ -507,6 +532,12 @@ uninstall_vpn() {
         echo -e "${YELLOW}[*] Menghentikan container Docker...${NC}"
         if [ -d "$target_dir" ]; then
             cd "$target_dir" && docker compose down -v --rmi all 2>/dev/null || true
+            if [ -f "$target_dir/vpn-firewall.sh" ]; then
+                bash "$target_dir/vpn-firewall.sh" remove "$target_dir/vpn_egress.conf" "$target_dir/run"
+            fi
+        fi
+        if [ -f "$VPN_MODULES_CONFIG" ]; then
+            rm -f "$VPN_MODULES_CONFIG" "$VPN_SYSCTL_CONFIG"
         fi
         
         echo -e "${YELLOW}[*] Menghentikan dan menghapus API & watchdog service...${NC}"

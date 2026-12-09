@@ -16,6 +16,7 @@ import select
 import tty
 import termios
 import json
+import shlex
 import urllib.parse
 from datetime import datetime, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -695,6 +696,194 @@ def check_and_kick_stuck_duplicates(prev_traffic: Dict[str, Dict[str, Any]]) -> 
 
     return current_traffic, kicked_count
 
+def read_network_state(*args: str) -> Optional[str]:
+    commands = [args]
+    if os.geteuid() != 0:
+        commands.append(("sudo", "-n", *args))
+    for container in ("pptp-server", "l2tp-server"):
+        commands.append(("sg", "docker", "-c", shlex.join(("docker", "exec", container, *args))))
+    for command in commands:
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=4,
+                                    cwd=VPN_DIR if command[0] == "sg" else None)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return result.stdout.strip()
+    return None
+
+
+def get_conntrack_summary(include_flows: bool = True) -> Dict[str, Any]:
+    summary: Dict[str, Any] = {"count": None, "max": None, "flows": None}
+    for key in ("count", "max"):
+        try:
+            with open(f"/proc/sys/net/netfilter/nf_conntrack_{key}") as f:
+                summary[key] = int(f.read().strip())
+        except (OSError, ValueError):
+            pass
+
+    if not include_flows:
+        return summary
+
+    output = read_network_state("conntrack", "-L", "-o", "extended")
+    if output is None:
+        return summary
+
+    sessions = {session["ip"]: session["username"] for session in get_active_sessions()}
+    flows: Dict[str, Any] = {"total": 0, "unreplied": 0, "syn_sent": 0, "clients": {}}
+    for line in output.splitlines():
+        endpoints = re.search(r"\bsrc=(\S+) dst=(\S+)", line)
+        if not endpoints:
+            continue
+        source, destination = endpoints.groups()
+        unreplied = "[UNREPLIED]" in line
+        flows["total"] += 1
+        flows["unreplied"] += unreplied
+        flows["syn_sent"] += " SYN_SENT " in line
+        if source in sessions:
+            client = flows["clients"].setdefault(source, {
+                "username": sessions[source], "total": 0, "unreplied": 0, "destinations": set(),
+            })
+            client["total"] += 1
+            client["unreplied"] += unreplied
+            client["destinations"].add(destination)
+
+    for client in flows["clients"].values():
+        client["destinations"] = len(client["destinations"])
+    summary["flows"] = flows
+    return summary
+
+
+def get_egress_guard_drops() -> Dict[str, Any]:
+    result: Dict[str, Any] = {"active": None, "early": None, "mode": None, "new_packets": None, "drops": {}}
+    rules = read_network_state("iptables-nft-save", "-c", "-t", "filter")
+    if rules is not None:
+        first_forward = None
+        jumps = 0
+        for line in rules.splitlines():
+            rule = re.match(r"^\[(\d+):\d+\] (-A .+)$", line)
+            if not rule:
+                continue
+            packets, spec = rule.groups()
+            if spec.startswith("-A FORWARD "):
+                if first_forward is None:
+                    first_forward = spec
+                if spec == "-A FORWARD -i ppp+ -j VPN-EGRESS-GUARD":
+                    jumps += 1
+            if not spec.startswith("-A VPN-EGRESS-GUARD "):
+                continue
+            label = re.search(r'--comment "?(vpn-[\w:-]+)', spec)
+            if not label:
+                continue
+            name = label.group(1)
+            if name == "vpn-observe-new":
+                result["new_packets"] = int(packets)
+            elif name in FLOOD_DROP_LABELS and spec.endswith("-j DROP"):
+                result["drops"][name] = result["drops"].get(name, 0) + int(packets)
+            elif name.startswith("vpn-config-v1:"):
+                result["mode"] = "observasi" if name == "vpn-config-v1:observasi" else "limit aktif"
+
+        required = {"vpn-drop-private", "vpn-drop-smb"}
+        if result["mode"] == "limit aktif":
+            required.update(("vpn-drop-rate", "vpn-drop-per-ip", "vpn-drop-total"))
+        result["active"] = (
+            first_forward == "-A FORWARD -i ppp+ -j VPN-EGRESS-GUARD"
+            and jumps == 1 and result["mode"] is not None
+            and result["new_packets"] is not None and required <= result["drops"].keys()
+        )
+
+    early_rules = read_network_state("nft", "-j", "list", "table", "ip", "vpn_egress_early")
+    if early_rules is not None:
+        try:
+            items = json.loads(early_rules)["nftables"]
+            early_hook = any(item.get("chain", {}).get("hook") == "prerouting"
+                             and item["chain"].get("prio") == -300 for item in items)
+            early_drop = any({"counter": "vpn_route_drop"} in item.get("rule", {}).get("expr", [])
+                             and {"drop": None} in item["rule"]["expr"] for item in items)
+            for item in items:
+                counter = item.get("counter", {})
+                if counter.get("name") == "vpn_route_drop":
+                    result["drops"]["vpn-route-drop"] = counter["packets"]
+            result["early"] = early_hook and early_drop and "vpn-route-drop" in result["drops"]
+        except (ValueError, KeyError, TypeError):
+            pass
+    return result
+
+
+FLOOD_DROP_LABELS = {
+    "vpn-route-drop": "Rute VPN jatuh ke internet",
+    "vpn-drop-private": "Tujuan privat non-PPP",
+    "vpn-drop-smb": "NetBIOS/SMB non-PPP",
+    "vpn-drop-rate": "Batas laju per IP",
+    "vpn-drop-per-ip": "Batas koneksi per IP",
+    "vpn-drop-total": "Batas koneksi gabungan",
+}
+FLOOD_CONNTRACK_WARNING = 0.8
+FLOOD_ALERT_INTERVAL = 60
+
+
+def conntrack_status(summary: Dict[str, Any]) -> Tuple[str, str]:
+    count, maximum = summary["count"], summary["max"]
+    if count is None or not maximum:
+        return "Data conntrack tidak dapat dibaca", "⚠️ CEK"
+    return f"{count:,} / {maximum:,} entri ({count / maximum:.1%})", (
+        "⚠️ TINGGI" if count >= maximum * FLOOD_CONNTRACK_WARNING else "🟢 OK"
+    )
+
+
+def egress_guard_status(guard: Dict[str, Any]) -> Tuple[str, str]:
+    if guard["active"] is True and guard["early"] is True:
+        return f"Guard dan penyaringan sebelum conntrack aktif. Mode {guard['mode']}.", "🟢 OK"
+    if guard["active"] is False or guard["early"] is False:
+        return "Guard atau penyaringan sebelum conntrack tidak aktif dengan benar", "🔴 CEK"
+    return "Status guard atau penyaringan sebelum conntrack tidak dapat dibaca", "⚠️ CEK"
+
+
+def print_flood_report():
+    summary = get_conntrack_summary()
+    guard = get_egress_guard_drops()
+    console.print(Rule("[bold magenta]Pemantauan Flood VPN[/bold magenta]"))
+    console.print(*conntrack_status(summary))
+    console.print(*egress_guard_status(guard))
+    if guard["new_packets"] is not None:
+        console.print(f"Paket NEW dari VPN yang diperiksa: {guard['new_packets']:,}")
+    for reason, packets in guard["drops"].items():
+        console.print(f"{FLOOD_DROP_LABELS[reason]}: {packets:,} paket dibuang")
+
+    flows = summary["flows"]
+    if flows is None:
+        console.print("Rincian koneksi tidak dapat dibaca.")
+        return
+    console.print(f"{flows['total']:,} entri diperiksa, {flows['unreplied']:,} tanpa balasan, "
+                  f"{flows['syn_sent']:,} SYN_SENT.")
+    if flows["clients"]:
+        table = Table(title="Koneksi menurut klien VPN")
+        for heading in ("IP VPN", "Pengguna", "Koneksi", "Tanpa balasan", "IP tujuan unik"):
+            table.add_column(heading)
+        for source, client in sorted(flows["clients"].items(), key=lambda row: -row[1]["total"]):
+            table.add_row(source, Text(client["username"]), str(client["total"]),
+                          str(client["unreplied"]), str(client["destinations"]))
+        console.print(table)
+
+
+def check_flood_alerts(previous_drops: Optional[Dict[str, int]] = None,
+                       last_alert: Optional[float] = None) -> Tuple[Dict[str, int], Optional[float]]:
+    summary = get_conntrack_summary(include_flows=False)
+    drops = get_egress_guard_drops()["drops"]
+    reasons = []
+    count, maximum = summary["count"], summary["max"]
+    if count is not None and maximum and count >= maximum * FLOOD_CONNTRACK_WARNING:
+        reasons.append(f"conntrack {count}/{maximum} ({count / maximum:.1%})")
+    for reason, packets in drops.items():
+        if previous_drops is not None and reason in previous_drops and packets > previous_drops[reason]:
+            reasons.append(f"{FLOOD_DROP_LABELS[reason]}: +{packets - previous_drops[reason]} paket")
+    now = time.monotonic()
+    if reasons and (last_alert is None or now - last_alert >= FLOOD_ALERT_INTERVAL):
+        log_watchdog_event("[FLOOD-ALERT] " + ", ".join(reasons))
+        last_alert = now
+    return drops, last_alert
+
+
 def run_watchdog(interval: int = 10, once: bool = False):
     """Run VPN watchdog daemon to monitor and auto-kick stuck duplicate sessions."""
     console.print(Rule("[bold magenta]VPN Auto-Kick Watchdog Daemon[/bold magenta]"))
@@ -712,12 +901,15 @@ def run_watchdog(interval: int = 10, once: bool = False):
 
         time.sleep(2)
         _, kicked = check_and_kick_stuck_duplicates(prev_traffic)
+        check_flood_alerts()
         console.print(f"[bold green]✔ Pemeriksaan selesai. Sesi stuck di-kick: {kicked}[/bold green]")
         return
 
     try:
+        previous_drops, last_alert = None, None
         while True:
             prev_traffic, kicked = check_and_kick_stuck_duplicates(prev_traffic)
+            previous_drops, last_alert = check_flood_alerts(previous_drops, last_alert)
             if kicked > 0:
                 console.print(f"[{time.strftime('%H:%M:%S')}] [bold red]Auto-kicked {kicked} stuck duplicate session(s)[/bold red]")
             time.sleep(interval)
@@ -1103,6 +1295,9 @@ def run_diagnostics():
     api_status = run_cmd("systemctl is-active vpn-api.service 2>/dev/null").strip()
     table.add_row("REST API Service (CRM)", f"vpn-api.service (Port {API_PORT})", "🟢 ACTIVE" if api_status == "active" else f"⚪ {api_status.upper() or 'INACTIVE'}")
 
+    table.add_row("Conntrack Table", *conntrack_status(get_conntrack_summary(include_flows=False)))
+    table.add_row("Egress Flood Guard", *egress_guard_status(get_egress_guard_drops()))
+
     console.print(table)
 
 def print_rate_limits_table():
@@ -1179,10 +1374,11 @@ def interactive_menu():
         console.print("[8] 🩺 Jalankan System & RADIUS Diagnostics")
         console.print("[9] 🛡️ Auto-Kick Watchdog (Cek Stuck / Log / Service)")
         console.print("[10] 🌐 REST API Gateway CRM (Status / Restart / Foreground)")
+        console.print("[11] 📈 Pantau Flood dan Conntrack VPN")
         console.print("[0] 🚪 Keluar")
         console.print()
 
-        choice = Prompt.ask("Pilih menu", choices=["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "0"], default="1")
+        choice = Prompt.ask("Pilih menu", choices=["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "0"], default="1")
 
         if choice == "1":
             console.clear()
@@ -1275,6 +1471,11 @@ def interactive_menu():
                 console.print(run_cmd(f"curl -s -H 'Authorization: Bearer {API_KEY}' http://127.0.0.1:{API_PORT}/api/users | json_pp 2>/dev/null || curl -s -H 'Authorization: Bearer {API_KEY}' http://127.0.0.1:{API_PORT}/api/users"))
             Prompt.ask("\nTekan Enter untuk kembali ke menu utama")
 
+        elif choice == "11":
+            console.clear()
+            print_flood_report()
+            Prompt.ask("\nTekan Enter untuk kembali ke menu utama")
+
         elif choice == "0":
             console.print("[bold green]Terima kasih! Keluar dari VPN CLI.[/bold green]")
             sys.exit(0)
@@ -1333,6 +1534,7 @@ def main():
 
     # Subcommand: diag
     subparsers.add_parser("diag", help="Jalankan uji diagnostic RADIUS & modul system")
+    subparsers.add_parser("flood", help="Tampilkan status conntrack, klien VPN, dan egress guard")
 
     args = parser.parse_args()
 
@@ -1371,6 +1573,8 @@ def main():
         view_logs(service=args.service, follow=not args.no_follow, lines=args.lines)
     elif args.command == "diag":
         run_diagnostics()
+    elif args.command == "flood":
+        print_flood_report()
 
 
 if __name__ == "__main__":

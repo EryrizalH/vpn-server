@@ -1,2 +1,3 @@
 *.sh text eol=lf
+vpn_egress.conf text eol=lf
 **/logrotate-ppp text eol=lf

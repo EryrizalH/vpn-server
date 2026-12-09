@@ -56,12 +56,18 @@ if [ "$*" = 'compose build' ] && [ "${FAIL_BUILD:-0}" = 1 ]; then
 fi
 """)
         self.write_command("apt-get", "exit 99\n")
+        for command in ("nft", "conntrack", "iptables-nft"):
+            self.write_command(command, "exit 99\n")
+        for command in ("modprobe", "sysctl"):
+            self.write_command(command, f'printf "%s\\n" "{command} $*" >> "$TEST_TRACE"\n')
         self.env = dict(os.environ, TEST_TRACE=str(self.trace), TEST_UNITS=str(self.units))
         self.env["PATH"] = f"{self.bin}:/usr/sbin:/usr/bin:/sbin:/bin"
         variables = {
             "VPN_LOG_DIR": self.log_dir,
             "VPN_LOGROTATE_CONFIG_DIR": self.config_dir,
             "VPN_LOGROTATE_STATE_DIR": self.state_dir,
+            "VPN_SYSCTL_CONFIG": self.root / "99-vpn.conf",
+            "VPN_MODULES_CONFIG": self.root / "vpn-conntrack.conf",
             "SYSTEMD_UNIT_DIR": self.units,
             "WATCHDOG_LOG_LINK": self.watchdog_link,
             "CLI_LINK": self.cli_link,
@@ -193,6 +199,8 @@ run_installation
             self.assertIn(f"systemctl restart {service}.service", self.trace.read_text())
         self.assertIn("systemctl restart vpn-logrotate.timer", self.trace.read_text())
         self.assertTrue(self.cli_link.is_symlink())
+        self.assertIn("net.netfilter.nf_conntrack_max = 65536", (self.root / "99-vpn.conf").read_text())
+        self.assertIn("xt_hashlimit", (self.root / "vpn-conntrack.conf").read_text().splitlines())
 
         # Verify all generated units with systemd's parser without starting them.
         if shutil.which("systemd-analyze"):
@@ -210,6 +218,8 @@ run_installation
             self.shell(f"rebuild_containers {shlex.quote(str(self.target))}")
             commands = self.trace.read_text().splitlines()
             self.assertEqual(commands[0], "docker compose build")
+            self.assertLess(commands.index("modprobe xt_hashlimit"),
+                            commands.index(f"sysctl -p {self.root / '99-vpn.conf'}"))
             self.assertLess(commands.index("systemctl stop vpn-watchdog.service"),
                             commands.index("docker compose stop pptp-vpn l2tp-vpn"))
             self.assertIn("docker compose up -d --no-build --force-recreate --remove-orphans", commands)
@@ -230,6 +240,8 @@ run_installation
         self.assertFalse(self.state_dir.exists())
         self.assertFalse((self.units / "vpn-logrotate.timer").exists())
         self.assertFalse((self.units / "vpn-logrotate.service").exists())
+        self.assertFalse((self.root / "99-vpn.conf").exists())
+        self.assertFalse((self.root / "vpn-conntrack.conf").exists())
         self.assertEqual(unrelated.read_text(), "keep me")
 
     def test_ppp_scheduler_retries_rotation_errors(self):
