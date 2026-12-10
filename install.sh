@@ -137,7 +137,7 @@ configure_host() {
 
 configure_vpn_kernel() {
     local mod
-    local modules=(nf_conntrack nf_conntrack_netlink xt_connlimit xt_hashlimit)
+    local modules=(nf_conntrack nf_conntrack_netlink xt_connlimit xt_hashlimit xt_string ts_kmp)
     for mod in "${modules[@]}"; do
         if ! modprobe "$mod" && [[ ! -d /sys/module/$mod ]]; then
             echo "Modul kernel $mod tidak tersedia." >&2

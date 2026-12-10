@@ -21,7 +21,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Set, Tuple
 
 import ipaddress
 
@@ -713,6 +713,16 @@ def read_network_state(*args: str) -> Optional[str]:
     return None
 
 
+CONNTRACK_ORIGINAL_TUPLE = re.compile(r"\bsrc=(\S+) dst=(\S+)(?: sport=(\d+) dport=(\d+))?")
+FLOOD_SCAN_MIN_TARGETS = 64
+FLOOD_SCAN_PENDING_RATIO = 0.8
+FLOOD_CONNECTION_MIN = 300
+FLOOD_CONNECTION_UNREPLIED_RATIO = 0.7
+FLOOD_CONNECTION_HIGH_VOLUME = 1000
+FLOOD_SWARM_MIN_IPS = 48
+FLOOD_SWARM_MIN_PORTS = 32
+
+
 def get_conntrack_summary(include_flows: bool = True) -> Dict[str, Any]:
     summary: Dict[str, Any] = {"count": None, "max": None, "flows": None}
     for key in ("count", "max"):
@@ -729,37 +739,118 @@ def get_conntrack_summary(include_flows: bool = True) -> Dict[str, Any]:
     if output is None:
         return summary
 
-    sessions = {session["ip"]: session["username"] for session in get_active_sessions()}
+    sessions = {session["ip"]: session for session in get_active_sessions()}
     flows: Dict[str, Any] = {"total": 0, "unreplied": 0, "syn_sent": 0, "clients": {}}
     for line in output.splitlines():
-        endpoints = re.search(r"\bsrc=(\S+) dst=(\S+)", line)
+        endpoints = CONNTRACK_ORIGINAL_TUPLE.search(line)
         if not endpoints:
             continue
-        source, destination = endpoints.groups()
+        source, destination, source_port, destination_port = endpoints.groups()
         unreplied = "[UNREPLIED]" in line
+        syn_sent = " SYN_SENT " in line
         flows["total"] += 1
         flows["unreplied"] += unreplied
-        flows["syn_sent"] += " SYN_SENT " in line
-        if source in sessions:
-            client = flows["clients"].setdefault(source, {
-                "username": sessions[source], "total": 0, "unreplied": 0, "destinations": set(),
-            })
-            client["total"] += 1
-            client["unreplied"] += unreplied
-            client["destinations"].add(destination)
+        flows["syn_sent"] += syn_sent
+        if source not in sessions:
+            continue
+
+        client = flows["clients"].get(source)
+        if client is None:
+            session = sessions[source]
+            client = {
+                "username": session["username"], "interface": session.get("interface", ""),
+                "session": (session.get("pid"), session.get("timestamp")),
+                "total": 0, "unreplied": 0, "destinations": set(), "tcp": 0,
+                "pending_syn": 0, "syn_ips": set(), "syn_ports": set(), "udp_sources": {},
+            }
+            flows["clients"][source] = client
+        client["total"] += 1
+        client["unreplied"] += unreplied
+        client["destinations"].add(destination)
+
+        # Use the original tuple, before masquerading merges clients into one public IP.
+        fields = line.split(maxsplit=3)
+        protocol = fields[2] if fields[0] in ("ipv4", "ipv6") else fields[0]
+        if protocol == "tcp":
+            client["tcp"] += 1
+            if syn_sent and unreplied:
+                client["pending_syn"] += 1
+                client["syn_ips"].add(destination)
+                if destination_port:
+                    client["syn_ports"].add(destination_port)
+        elif protocol == "udp" and source_port and destination_port and destination not in sessions:
+            client["udp_sources"].setdefault(source_port, []).append((destination, destination_port))
 
     for client in flows["clients"].values():
-        client["destinations"] = len(client["destinations"])
+        for key in ("destinations", "syn_ips", "syn_ports"):
+            client[key] = len(client[key])
+        udp_sources = {}
+        for port, endpoints in client["udp_sources"].items():
+            if len(endpoints) < FLOOD_SWARM_MIN_IPS:
+                continue
+            ips, ports = set(), set()
+            for ip, dst_port in endpoints:
+                try:
+                    address = ipaddress.ip_address(ip)
+                except ValueError:
+                    continue
+                if address.is_global and not address.is_multicast:
+                    ips.add(ip)
+                    ports.add(dst_port)
+            udp_sources[port] = (len(ips), len(ports))
+        client["udp_sources"] = udp_sources
     summary["flows"] = flows
     return summary
 
 
+def get_flood_findings(summary: Dict[str, Any]) -> Dict[Tuple[Any, ...], str]:
+    findings = {}
+    flows = summary["flows"]
+    if flows is None:
+        return findings
+
+    for source, client in flows["clients"].items():
+        username, iface = client["username"], client["interface"]
+        session = (source, username, iface, *client["session"])
+        identity = f"{username!r} ({source}{', ' + iface if iface else ''})"
+
+        if (max(client["syn_ips"], client["syn_ports"]) >= FLOOD_SCAN_MIN_TARGETS
+                and client["pending_syn"] >= client["tcp"] * FLOOD_SCAN_PENDING_RATIO):
+            findings[(*session, "scan")] = (
+                f"Indikasi scan TCP {identity} | {client['pending_syn']} SYN_SENT tanpa balasan, "
+                f"{client['syn_ips']} IP tujuan, {client['syn_ports']} port tujuan"
+            )
+        if (client["total"] >= FLOOD_CONNECTION_MIN
+                and client["unreplied"] >= client["total"] * FLOOD_CONNECTION_UNREPLIED_RATIO):
+            findings[(*session, "flood")] = (
+                f"Indikasi flood koneksi {identity} | {client['total']} koneksi tercatat, "
+                f"{client['unreplied']} tanpa balasan"
+            )
+        elif client["total"] >= FLOOD_CONNECTION_HIGH_VOLUME:
+            findings[(*session, "volume")] = (
+                f"Beban koneksi tinggi {identity} | {client['total']} koneksi tercatat, "
+                f"{client['unreplied']} tanpa balasan"
+            )
+
+        for port, (ips, ports) in client["udp_sources"].items():
+            if ips >= FLOOD_SWARM_MIN_IPS and ports >= FLOOD_SWARM_MIN_PORTS:
+                findings[(*session, "swarm", port)] = (
+                    f"Indikasi swarm UDP/P2P {identity} | port sumber {port}, "
+                    f"{ips} IP tujuan, {ports} port tujuan"
+                )
+    return findings
+
+
 def get_egress_guard_drops() -> Dict[str, Any]:
-    result: Dict[str, Any] = {"active": None, "early": None, "mode": None, "new_packets": None, "drops": {}}
+    result: Dict[str, Any] = {
+        "active": None, "early": None, "mode": None, "bittorrent": None,
+        "new_packets": None, "drops": {},
+    }
     rules = read_network_state("iptables-nft-save", "-c", "-t", "filter")
     if rules is not None:
         first_forward = None
         jumps = 0
+        torrent_ports = None
         for line in rules.splitlines():
             rule = re.match(r"^\[(\d+):\d+\] (-A .+)$", line)
             if not rule:
@@ -782,15 +873,25 @@ def get_egress_guard_drops() -> Dict[str, Any]:
                 result["drops"][name] = result["drops"].get(name, 0) + int(packets)
             elif name.startswith("vpn-config-v1:"):
                 result["mode"] = "observasi" if name == "vpn-config-v1:observasi" else "limit aktif"
+            elif name.startswith("vpn-config-v2:"):
+                ports, _, profile = name.split(":", 1)[1].partition(":")
+                if ports in ("0", "1") and profile:
+                    torrent_ports = ports == "1"
+                    result["mode"] = "observasi" if profile == "observasi" else "limit aktif"
 
         required = {"vpn-drop-private", "vpn-drop-smb"}
         if result["mode"] == "limit aktif":
             required.update(("vpn-drop-rate", "vpn-drop-per-ip", "vpn-drop-total"))
+        if torrent_ports is not None:
+            required.add("vpn-drop-bt-signature")
+            if torrent_ports:
+                required.add("vpn-drop-bt-port")
         result["active"] = (
             first_forward == "-A FORWARD -i ppp+ -j VPN-EGRESS-GUARD"
             and jumps == 1 and result["mode"] is not None
             and result["new_packets"] is not None and required <= result["drops"].keys()
         )
+        result["bittorrent"] = result["active"] and torrent_ports is not None
 
     early_rules = read_network_state("nft", "-j", "list", "table", "ip", "vpn_egress_early")
     if early_rules is not None:
@@ -814,12 +915,15 @@ FLOOD_DROP_LABELS = {
     "vpn-route-drop": "Rute VPN jatuh ke internet",
     "vpn-drop-private": "Tujuan privat non-PPP",
     "vpn-drop-smb": "NetBIOS/SMB non-PPP",
+    "vpn-drop-bt-port": "BitTorrent berdasarkan port tujuan",
+    "vpn-drop-bt-signature": "BitTorrent berdasarkan penanda protokol",
     "vpn-drop-rate": "Batas laju per IP",
     "vpn-drop-per-ip": "Batas koneksi per IP",
     "vpn-drop-total": "Batas koneksi gabungan",
 }
 FLOOD_CONNTRACK_WARNING = 0.8
 FLOOD_ALERT_INTERVAL = 60
+FLOOD_FLOW_SAMPLE_INTERVAL = 10
 
 
 def conntrack_status(summary: Dict[str, Any]) -> Tuple[str, str]:
@@ -833,7 +937,9 @@ def conntrack_status(summary: Dict[str, Any]) -> Tuple[str, str]:
 
 def egress_guard_status(guard: Dict[str, Any]) -> Tuple[str, str]:
     if guard["active"] is True and guard["early"] is True:
-        return f"Guard dan penyaringan sebelum conntrack aktif. Mode {guard['mode']}.", "🟢 OK"
+        if guard["bittorrent"]:
+            return f"Guard, filter BitTorrent, dan penyaringan sebelum conntrack aktif. Mode {guard['mode']}.", "🟢 OK"
+        return "Guard aktif. Muat ulang aturan untuk mengaktifkan filter BitTorrent.", "⚠️ CEK"
     if guard["active"] is False or guard["early"] is False:
         return "Guard atau penyaringan sebelum conntrack tidak aktif dengan benar", "🔴 CEK"
     return "Status guard atau penyaringan sebelum conntrack tidak dapat dibaca", "⚠️ CEK"
@@ -865,6 +971,14 @@ def print_flood_report():
                           str(client["unreplied"]), str(client["destinations"]))
         console.print(table)
 
+    findings = get_flood_findings(summary)
+    if findings:
+        console.print(Rule("Indikasi dari sampel conntrack"))
+        for evidence in findings.values():
+            console.print(Text(evidence))
+    else:
+        console.print("Sampel ini tidak menunjukkan pola scan, flood koneksi, atau swarm UDP.")
+
 
 def check_flood_alerts(previous_drops: Optional[Dict[str, int]] = None,
                        last_alert: Optional[float] = None) -> Tuple[Dict[str, int], Optional[float]]:
@@ -882,6 +996,17 @@ def check_flood_alerts(previous_drops: Optional[Dict[str, int]] = None,
         log_watchdog_event("[FLOOD-ALERT] " + ", ".join(reasons))
         last_alert = now
     return drops, last_alert
+
+
+def log_persistent_flood_findings(findings: Dict[Tuple[Any, ...], str], previous: Set[Tuple[Any, ...]],
+                                  recent_alerts: Dict[Tuple[Any, ...], float], now: float
+                                  ) -> Dict[Tuple[Any, ...], float]:
+    recent_alerts = {key: logged for key, logged in recent_alerts.items() if now - logged < FLOOD_ALERT_INTERVAL}
+    for key, evidence in findings.items():
+        if key in previous and key not in recent_alerts:
+            log_watchdog_event(f"[FLOOD-ALERT] {evidence} | terlihat pada dua sampel berturut-turut")
+            recent_alerts[key] = now
+    return recent_alerts
 
 
 def run_watchdog(interval: int = 10, once: bool = False):
@@ -907,9 +1032,19 @@ def run_watchdog(interval: int = 10, once: bool = False):
 
     try:
         previous_drops, last_alert = None, None
+        previous_findings: Set[Tuple[Any, ...]] = set()
+        recent_client_alerts: Dict[Tuple[Any, ...], float] = {}
+        next_flow_sample = 0.0
         while True:
             prev_traffic, kicked = check_and_kick_stuck_duplicates(prev_traffic)
             previous_drops, last_alert = check_flood_alerts(previous_drops, last_alert)
+            now = time.monotonic()
+            if now >= next_flow_sample:
+                findings = get_flood_findings(get_conntrack_summary()) if prev_traffic else {}
+                recent_client_alerts = log_persistent_flood_findings(
+                    findings, previous_findings, recent_client_alerts, now)
+                previous_findings = set(findings)
+                next_flow_sample = now + FLOOD_FLOW_SAMPLE_INTERVAL
             if kicked > 0:
                 console.print(f"[{time.strftime('%H:%M:%S')}] [bold red]Auto-kicked {kicked} stuck duplicate session(s)[/bold red]")
             time.sleep(interval)

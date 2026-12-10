@@ -46,7 +46,13 @@ VPN_EGRESS_CONN_LIMIT=300
 VPN_EGRESS_RATE=30
 VPN_EGRESS_BURST=60
 VPN_EGRESS_TOTAL_LIMIT=0
+VPN_EGRESS_BLOCK_TORRENT_PORTS=1
 source "$config"
+
+if [[ $VPN_EGRESS_BLOCK_TORRENT_PORTS != 0 && $VPN_EGRESS_BLOCK_TORRENT_PORTS != 1 ]]; then
+    echo 'VPN_EGRESS_BLOCK_TORRENT_PORTS harus 0 atau 1.' >&2
+    exit 2
+fi
 
 profile=observasi
 case "$VPN_EGRESS_LIMITS" in
@@ -83,7 +89,7 @@ table ip vpn_egress_early {
 EOF
 fi
 
-marker="vpn-config-v1:$profile"
+marker="vpn-config-v2:$VPN_EGRESS_BLOCK_TORRENT_PORTS:$profile"
 rebuild_guard=1
 if "${iptables[@]}" -C "$chain" -m comment --comment "$marker" -j RETURN >/dev/null 2>&1; then
     rebuild_guard=0
@@ -129,6 +135,15 @@ write_duplicate_deletions() {
         done
         for proto in tcp udp; do
             printf '%s\n' "-A $chain ! -o ppp+ -p $proto -m multiport --dports 135,137,138,139,445 -m conntrack --ctdir ORIGINAL -m comment --comment vpn-drop-smb -j DROP"
+            if [[ $VPN_EGRESS_BLOCK_TORRENT_PORTS == 1 ]]; then
+                printf '%s\n' "-A $chain ! -o ppp+ -p $proto -m multiport --dports 6881:6889,6969,51413 -m conntrack --ctdir ORIGINAL -m comment --comment vpn-drop-bt-port -j DROP"
+            fi
+            printf '%s\n' "-A $chain ! -o ppp+ -p $proto -m string --algo kmp --from 28 --to 160 --hex-string \"|13|BitTorrent protocol\" -m comment --comment vpn-drop-bt-signature -j DROP"
+        done
+        # BEP 15 UDP tracker connect header, then the BEP 5 DHT ID and message type.
+        printf '%s\n' "-A $chain ! -o ppp+ -p udp -m string --algo kmp --from 28 --to 84 --hex-string \"|000004172710198000000000|\" -m comment --comment vpn-drop-bt-signature -j DROP"
+        for type in q r; do
+            printf '%s\n' "-A $chain ! -o ppp+ -p udp -m string --algo kmp --from 28 --to 192 --string 2:id20: -m string --algo kmp --from 28 --to 768 --string 1:y1:$type -m comment --comment vpn-drop-bt-signature -j DROP"
         done
         new_flow='-m conntrack --ctstate NEW --ctdir ORIGINAL'
         printf '%s\n' "-A $chain $new_flow -m comment --comment vpn-observe-new"

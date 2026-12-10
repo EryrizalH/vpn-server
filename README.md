@@ -169,6 +169,19 @@ Installer memuat modul Netfilter dan menerapkan setelan conntrack untuk seluruh 
 
 Jalankan `vpn-cli flood` pada jam sibuk untuk melihat pemakaian tabel, koneksi per klien, dan penghitung paket. Selisih penghitung `Paket NEW` antar pembacaan dibagi selang waktu menunjukkan laju paket `NEW` VPN. Watchdog mencatat `[FLOOD-ALERT]` saat kapasitas mencapai 80% atau penghitung drop bertambah, dengan jeda setidaknya 60 detik antar peringatan. Peringatan flood hanya dicatat.
 
+### Deteksi pola per klien
+
+`vpn-cli flood` dan menu `[11]` menampilkan indikasi dari satu sampel conntrack. Setiap temuan menyertakan nama pengguna, IP VPN, antarmuka PPP, dan angka yang memicu deteksi.
+
+- **Scan TCP** memerlukan minimal 64 IP atau port tujuan dari koneksi `SYN_SENT` tanpa balasan. Koneksi tersebut harus mencakup sedikitnya 80% koneksi TCP klien yang tercatat.
+- **Flood koneksi** memerlukan minimal 300 koneksi tercatat dengan sedikitnya 70% tanpa balasan.
+- **Beban koneksi tinggi** muncul saat satu klien mencapai 1.000 koneksi tercatat, termasuk saat trafik mendapat balasan.
+- **Swarm UDP/P2P** memerlukan sedikitnya 48 IP publik dan 32 port tujuan yang berbeda dari satu port sumber klien. Banyak koneksi QUIC yang semuanya menuju port `443` tidak memenuhi syarat ini.
+
+Pada interval watchdog standar, sampel diperbarui sekitar setiap 10 detik. Watchdog mencatat indikasi sesi setelah pola yang sama terlihat pada dua sampel berturut-turut, dengan jeda 60 detik per pola dan sesi. Penghitung paket yang cocok dengan filter BitTorrent tetap ditampilkan terpisah. Deteksi pola memakai metadata koneksi dan hanya mencatat peringatan. Pola UDP saja tidak membuktikan penggunaan BitTorrent.
+
+### Menerapkan batas koneksi
+
 Setelah beban normal terukur, isi `VPN_EGRESS_TOTAL_LIMIT` di `vpn_egress.conf` dengan batas gabungan yang menyisakan ruang bagi layanan host. Periksa batas per IP (`300` koneksi, `30` paket `NEW` per detik, burst `60`), lalu ubah `VPN_EGRESS_LIMITS=1`. Terapkan aturan pada host tanpa restart kontainer dari direktori instalasi.
 
 ```bash
@@ -177,6 +190,12 @@ vpn-cli diag
 ```
 
 Untuk kembali ke mode observasi, setel `VPN_EGRESS_LIMITS=0` dan terapkan ulang aturan.
+
+### Filter BitTorrent
+
+Filter memeriksa trafik IPv4 dari klien VPN ke antarmuka non-PPP, termasuk saat limit koneksi masih dalam mode observasi. Filter membuang paket yang memuat penanda handshake BitTorrent, DHT, atau permintaan koneksi tracker UDP yang dikenali. `vpn-cli flood` menampilkan jumlah paket yang dibuang menurut port tujuan dan penanda protokol.
+
+Port tujuan `6881–6889`, `6969`, dan `51413` diblokir pada TCP dan UDP. Trafik UDP lain seperti DNS, panggilan, dan game tetap mengikuti aturan egress yang berlaku. Jika layanan sah memakai port tersebut, setel `VPN_EGRESS_BLOCK_TORRENT_PORTS=0` dan terapkan ulang firewall. Filter penanda protokol tetap aktif. Filter berbasis paket dapat melewatkan koneksi BitTorrent yang terenkripsi atau yang penandanya tersebar di beberapa paket.
 
 ## 📜 Batas dan Rotasi Log
 
