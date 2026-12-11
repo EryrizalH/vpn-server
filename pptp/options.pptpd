@@ -6,6 +6,14 @@ refuse-chap
 refuse-mschap
 require-mschap-v2
 require-mppe-128
+nobsdcomp
+nodeflate
+novj
+novjccomp
+nopcomp
+noaccomp
+noipv6
+nodefaultroute
 asyncmap 0
 auth
 crtscts
@@ -15,8 +23,9 @@ modem
 mru 1400
 mtu 1400
 proxyarp
-lcp-echo-interval 10
-lcp-echo-failure 3
+lcp-echo-interval 30
+lcp-echo-failure 4
+lcp-echo-adaptive
 plugin radius.so
 radius-config-file /etc/radiusclient/radiusclient.conf
 
