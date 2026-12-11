@@ -15,7 +15,10 @@ import argparse
 import select
 import tty
 import termios
+import fcntl
 import json
+import socket
+import struct
 import shlex
 import urllib.parse
 from datetime import datetime, timezone
@@ -79,6 +82,9 @@ WATCHDOG_LOG_FILE = "/var/log/vpn-watchdog.log"
 LOCAL_RUN_DIR = os.path.join(VPN_DIR, "run")
 LOCAL_ACTIVE_FILE = os.path.join(LOCAL_RUN_DIR, "active_ppp_users.txt")
 LOCAL_WATCHDOG_LOG = os.path.join(LOCAL_RUN_DIR, "vpn-watchdog.log")
+DEFAULT_PUSH_ROUTES = ("192.168.0.0/16",)
+DHCP_MAGIC_COOKIE = b"\x63\x82\x53\x63"
+SIOCGIFADDR = 0x8915
 
 def get_ip_sort_key(session: Dict[str, Any]):
     """Return ipaddress object for numerical IP sorting."""
@@ -305,6 +311,15 @@ def print_status_dashboard():
     else:
         watchdog_status = "[dim]Not installed / Standalone[/dim]"
     stat_table.add_row("Auto-Kick Watchdog", watchdog_status)
+
+    dhcp_check = run_cmd("systemctl is-active vpn-dhcp.service 2>/dev/null")
+    if dhcp_check == "active":
+        dhcp_status = "[bold green]Active (Running)[/bold green]"
+    elif dhcp_check == "inactive":
+        dhcp_status = "[yellow]Inactive[/yellow]"
+    else:
+        dhcp_status = "[dim]Not installed / Standalone[/dim]"
+    stat_table.add_row("DHCP Route Push (Opt 249)", dhcp_status)
 
     stat_table.add_row("Total Active VPN Users", f"[bold green]{total_count}[/bold green]")
     stat_table.add_row("  - Active L2TP Users", str(l2tp_count))
@@ -1315,6 +1330,243 @@ def run_api_server(host: str = "0.0.0.0", port: Optional[int] = None, api_key: O
         httpd.server_close()
         console.print("[green][✔] REST API server berhasil dihentikan.[/green]")
 
+def parse_push_routes(raw_routes: Optional[str] = None) -> List[ipaddress.IPv4Network]:
+    """Parse daftar CIDR IPv4 yang di-push lewat DHCP Option 121/249."""
+    source = raw_routes if raw_routes is not None else os.environ.get("VPN_PUSH_ROUTES", ",".join(DEFAULT_PUSH_ROUTES))
+    tokens = [tok.strip() for tok in re.split(r"[,\s]+", source.strip()) if tok.strip()]
+    if not tokens:
+        raise ValueError("Daftar VPN_PUSH_ROUTES tidak boleh kosong.")
+    routes: List[ipaddress.IPv4Network] = []
+    seen: Set[str] = set()
+    for token in tokens:
+        net = ipaddress.IPv4Network(token, strict=True)
+        key = str(net)
+        if key not in seen:
+            seen.add(key)
+            routes.append(net)
+    return routes
+
+
+def encode_classless_static_routes(
+    routes: List[ipaddress.IPv4Network],
+    gateway: str = "0.0.0.0",
+) -> bytes:
+    """Encode daftar IPv4Network ke payload DHCP Option 121/249 (RFC 3442)."""
+    gw_bytes = ipaddress.IPv4Address(gateway).packed
+    payload = bytearray()
+    for net in routes:
+        prefixlen = net.prefixlen
+        sig_octets = (prefixlen + 7) // 8
+        payload.append(prefixlen)
+        payload.extend(net.network_address.packed[:sig_octets])
+        payload.extend(gw_bytes)
+    encoded = bytes(payload)
+    if len(encoded) > 255:
+        raise ValueError("Payload DHCP Option 121/249 melebihi batas 255 byte.")
+    return encoded
+
+
+def parse_dhcp_packet(packet: bytes) -> Optional[Dict[str, Any]]:
+    """Parse paket BOOTP/DHCP request; mengembalikan None jika bukan DHCP valid."""
+    if len(packet) < 240:
+        return None
+    if packet[0] != 1 or packet[236:240] != DHCP_MAGIC_COOKIE:
+        return None
+
+    options: Dict[int, bytes] = {}
+    idx = 240
+    total_len = len(packet)
+    while idx < total_len:
+        code = packet[idx]
+        idx += 1
+        if code == 0:
+            continue
+        if code == 255:
+            break
+        if idx >= total_len:
+            return None
+        opt_len = packet[idx]
+        idx += 1
+        if idx + opt_len > total_len:
+            return None
+        options[code] = packet[idx : idx + opt_len]
+        idx += opt_len
+
+    msg_type_bytes = options.get(53)
+    msg_type = msg_type_bytes[0] if msg_type_bytes and len(msg_type_bytes) == 1 else None
+    prl = list(options.get(55, b""))
+
+    return {
+        "htype": packet[1],
+        "hlen": packet[2],
+        "xid": packet[4:8],
+        "flags": struct.unpack("!H", packet[10:12])[0],
+        "ciaddr": socket.inet_ntoa(packet[12:16]),
+        "giaddr": packet[24:28],
+        "chaddr": packet[28:44],
+        "msg_type": msg_type,
+        "param_req_list": prl,
+        "options": options,
+    }
+
+
+def build_dhcp_inform_ack(
+    request: Dict[str, Any],
+    server_ip: str,
+    routes: List[ipaddress.IPv4Network],
+    gateway: str = "0.0.0.0",
+) -> bytes:
+    """Bangun paket DHCPACK untuk membalas DHCPINFORM dengan Option 121 & 249."""
+    encoded_routes = encode_classless_static_routes(routes, gateway=gateway)
+    server_bytes = ipaddress.IPv4Address(server_ip).packed
+    ciaddr_bytes = ipaddress.IPv4Address(request["ciaddr"]).packed
+
+    header = bytearray(236)
+    header[0] = 2  # BOOTREPLY
+    header[1] = request["htype"] & 0xFF
+    header[2] = request["hlen"] & 0xFF
+    header[3] = 0
+    header[4:8] = request["xid"]
+    header[12:16] = ciaddr_bytes
+    header[24:28] = request["giaddr"]
+    header[28:44] = request["chaddr"]
+
+    options = bytearray()
+    options.extend(DHCP_MAGIC_COOKIE)
+    options.extend(bytes([53, 1, 5]))  # DHCPACK
+    options.extend(bytes([54, 4]) + server_bytes)  # Server Identifier
+    options.extend(bytes([121, len(encoded_routes)]) + encoded_routes)
+    options.extend(bytes([249, len(encoded_routes)]) + encoded_routes)
+    options.append(255)  # End
+
+    packet = bytes(header) + bytes(options)
+    if len(packet) < 300:
+        packet += b"\x00" * (300 - len(packet))
+    return packet
+
+
+def get_interface_ipv4(ifname: str) -> Optional[str]:
+    """Ambil alamat IPv4 lokal dari interface Linux (mis. ppp0) lewat ioctl SIOCGIFADDR."""
+    if not ifname:
+        return None
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        ifreq = struct.pack("256s", ifname.encode("ascii", errors="ignore")[:15])
+        try:
+            res = fcntl.ioctl(sock.fileno(), SIOCGIFADDR, ifreq)
+        except OSError:
+            return None
+    return socket.inet_ntoa(res[20:24])
+
+
+def handle_dhcp_inform_packet(
+    data: bytes,
+    src_addr: Tuple[str, int],
+    ifname: str,
+    routes: List[ipaddress.IPv4Network],
+    gateway: str = "0.0.0.0",
+) -> Optional[Tuple[bytes, Tuple[str, int], str]]:
+    """Proses paket DHCPINFORM masuk dari interface ppp+; abaikan interface lain."""
+    if not ifname or not ifname.startswith("ppp"):
+        return None
+
+    req = parse_dhcp_packet(data)
+    if not req or req["msg_type"] != 8:  # DHCPINFORM
+        return None
+
+    target_ip = req["ciaddr"] if req["ciaddr"] != "0.0.0.0" else src_addr[0]
+    if target_ip in ("0.0.0.0", "255.255.255.255"):
+        return None
+    try:
+        ipaddress.IPv4Address(target_ip)
+    except ValueError:
+        return None
+
+    server_ip = get_interface_ipv4(ifname)
+    if not server_ip:
+        return None
+
+    ack = build_dhcp_inform_ack(req, server_ip, routes, gateway=gateway)
+    target_port = src_addr[1] if src_addr[1] else 68
+    return ack, (target_ip, target_port), server_ip
+
+
+def extract_pktinfo_ifindex(ancdata: List[Tuple[int, int, bytes]]) -> Optional[int]:
+    """Ekstrak ipi_ifindex dari ancillary data IP_PKTINFO."""
+    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+        if cmsg_level == socket.IPPROTO_IP and cmsg_type == socket.IP_PKTINFO and len(cmsg_data) >= 4:
+            return struct.unpack("=i", cmsg_data[:4])[0]
+    return None
+
+
+def run_dhcp_responder(
+    host: str = "0.0.0.0",
+    port: int = 67,
+    routes_spec: Optional[str] = None,
+    gateway: Optional[str] = None,
+):
+    """Jalankan responder DHCPINFORM khusus interface ppp+ untuk push static route Option 121/249."""
+    try:
+        routes = parse_push_routes(routes_spec)
+        gw = gateway if gateway is not None else os.environ.get("VPN_PUSH_GATEWAY", "0.0.0.0")
+        ipaddress.IPv4Address(gw)
+    except ValueError as e:
+        console.print(f"[bold red]❌ Konfigurasi route DHCP tidak valid: {e}[/bold red]")
+        sys.exit(1)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_PKTINFO, 1)
+    try:
+        sock.bind((host, port))
+    except Exception as e:
+        sock.close()
+        console.print(f"[bold red]❌ Gagal bind DHCP responder di {host}:{port}: {e}[/bold red]")
+        sys.exit(1)
+
+    routes_label = ", ".join(str(r) for r in routes)
+    sys.stdout.write(
+        f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [DHCP-PUSH] "
+        f"Listening on {host}:{port} (ppp+ only) -> routes=[{routes_label}], gw={gw}\n"
+    )
+    sys.stdout.flush()
+
+    try:
+        while True:
+            data, ancdata, _flags, src_addr = sock.recvmsg(4096, socket.CMSG_SPACE(128))
+            ifindex = extract_pktinfo_ifindex(ancdata)
+            if ifindex is None:
+                continue
+            try:
+                ifname = socket.if_indextoname(ifindex)
+            except OSError:
+                continue
+
+            result = handle_dhcp_inform_packet(data, src_addr, ifname, routes, gateway=gw)
+            if not result:
+                continue
+
+            ack_packet, target_addr, server_ip = result
+            pktinfo = struct.pack("=i4s4s", ifindex, socket.inet_aton(server_ip), b"\x00\x00\x00\x00")
+            try:
+                sock.sendmsg([ack_packet], [(socket.IPPROTO_IP, socket.IP_PKTINFO, pktinfo)], 0, target_addr)
+                sys.stdout.write(
+                    f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [DHCP-PUSH] "
+                    f"DHCPINFORM {ifname} ({target_addr[0]}:{target_addr[1]}) <- DHCPACK Opt 121/249 [{routes_label}] via {server_ip}\n"
+                )
+                sys.stdout.flush()
+            except OSError as e:
+                sys.stdout.write(
+                    f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [DHCP-PUSH] "
+                    f"Gagal kirim DHCPACK ke {ifname} ({target_addr[0]}): {e}\n"
+                )
+                sys.stdout.flush()
+    except KeyboardInterrupt:
+        console.print("\n[yellow][*] Menghentikan DHCP Route Push responder...[/yellow]")
+    finally:
+        sock.close()
+
+
 
 def manage_containers(action: str, service: str = "all"):
     """Handle docker compose start, stop, restart, rebuild."""
@@ -1429,6 +1681,12 @@ def run_diagnostics():
     # 9. Check REST API Service (CRM)
     api_status = run_cmd("systemctl is-active vpn-api.service 2>/dev/null").strip()
     table.add_row("REST API Service (CRM)", f"vpn-api.service (Port {API_PORT})", "🟢 ACTIVE" if api_status == "active" else f"⚪ {api_status.upper() or 'INACTIVE'}")
+
+    # 10. Check DHCPInform Route Push Service
+    dhcp_status = run_cmd("systemctl is-active vpn-dhcp.service 2>/dev/null").strip()
+    table.add_row("DHCP Route Push (Opt 249)", "vpn-dhcp.service (UDP 67 on ppp+)", "🟢 ACTIVE" if dhcp_status == "active" else f"⚪ {dhcp_status.upper() or 'INACTIVE'}")
+    has_dhcp_ufw = "67/udp" in ufw_out and "ppp+" in ufw_out
+    table.add_row("UFW DHCPInform Rule", "allow in on ppp+ 67/udp", "🟢 OK" if has_dhcp_ufw else "⚠️ MISSING")
 
     table.add_row("Conntrack Table", *conntrack_status(get_conntrack_summary(include_flows=False)))
     table.add_row("Egress Flood Guard", *egress_guard_status(get_egress_guard_drops()))
@@ -1643,6 +1901,13 @@ def main():
     api_p.add_argument("--host", default="0.0.0.0", help="Host binding (default: 0.0.0.0)")
     api_p.add_argument("--key", default=None, help="API Key (default: dari file .env)")
 
+    # Subcommand: dhcp
+    dhcp_p = subparsers.add_parser("dhcp", help="Jalankan responder DHCPINFORM (Option 121/249) pada interface ppp+")
+    dhcp_p.add_argument("-p", "--port", type=int, default=67, help="Port UDP DHCP (default: 67)")
+    dhcp_p.add_argument("--host", default="0.0.0.0", help="Host binding (default: 0.0.0.0)")
+    dhcp_p.add_argument("--routes", default=None, help="Daftar CIDR route dipisah koma (default: 192.168.0.0/16)")
+    dhcp_p.add_argument("--gateway", default=None, help="Gateway next-hop Option 121/249 (default: 0.0.0.0 On-link)")
+
     # Subcommand: rate
     rate_p = subparsers.add_parser("rate", help="Kelola limitasi bandwidth (rate limits)")
     rate_sub = rate_p.add_subparsers(dest="rate_action", help="Aksi rate limit")
@@ -1685,6 +1950,8 @@ def main():
         run_watchdog(interval=args.interval, once=args.once)
     elif args.command == "api":
         run_api_server(host=args.host, port=args.port, api_key=args.key)
+    elif args.command == "dhcp":
+        run_dhcp_responder(host=args.host, port=args.port, routes_spec=args.routes, gateway=args.gateway)
     elif args.command == "rate":
         limits = get_bandwidth_limits()
         if not args.rate_action or args.rate_action == "list":

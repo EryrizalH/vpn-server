@@ -122,6 +122,7 @@ configure_host() {
         ufw allow 500/udp comment "VPN IPsec ISAKMP" >/dev/null 2>&1 || true
         ufw allow 4500/udp comment "VPN IPsec NAT-T" >/dev/null 2>&1 || true
         ufw allow 6155/tcp comment "VPN REST API" >/dev/null 2>&1 || true
+        ufw allow in on ppp+ to any port 67 proto udp comment "VPN DHCPInform" >/dev/null 2>&1 || true
 
         # ponytail: Allow forwarding in UFW so VPN clients have internet access (Full Tunnel)
         if [ -f /etc/default/ufw ]; then
@@ -232,7 +233,7 @@ EOF
 # Function: Stop writers before migrating logs or removing their configuration.
 stop_vpn_services() {
     local unit
-    for unit in vpn-logrotate.timer vpn-logrotate.service vpn-watchdog.service vpn-api.service; do
+    for unit in vpn-logrotate.timer vpn-logrotate.service vpn-watchdog.service vpn-api.service vpn-dhcp.service; do
         if systemctl cat "$unit" >/dev/null 2>&1; then
             systemctl stop "$unit"
         fi
@@ -270,11 +271,11 @@ setup_log_rotation() {
     chmod 777 "$target_dir/run"
     chmod 666 "$target_dir/run/active_ppp_users.txt" "$target_dir/run/vpn-watchdog.log"
     ln -sf "$target_dir/run/vpn-watchdog.log" "$WATCHDOG_LOG_LINK"
-    touch "$VPN_LOG_DIR/api.log" "$VPN_LOG_DIR/watchdog-service.log"
-    chmod 640 "$VPN_LOG_DIR/api.log" "$VPN_LOG_DIR/watchdog-service.log"
+    touch "$VPN_LOG_DIR/api.log" "$VPN_LOG_DIR/watchdog-service.log" "$VPN_LOG_DIR/dhcp-service.log"
+    chmod 640 "$VPN_LOG_DIR/api.log" "$VPN_LOG_DIR/watchdog-service.log" "$VPN_LOG_DIR/dhcp-service.log"
 
     cat <<EOF > "$VPN_LOGROTATE_CONFIG_DIR/logrotate.conf"
-"$target_dir/run/vpn-watchdog.log" "$VPN_LOG_DIR/api.log" "$VPN_LOG_DIR/watchdog-service.log" {
+"$target_dir/run/vpn-watchdog.log" "$VPN_LOG_DIR/api.log" "$VPN_LOG_DIR/watchdog-service.log" "$VPN_LOG_DIR/dhcp-service.log" {
     size 10M
     rotate 2
     compress
@@ -323,7 +324,7 @@ remove_log_rotation() {
     systemctl disable vpn-logrotate.timer 2>/dev/null || true
     rm -f "$SYSTEMD_UNIT_DIR/vpn-logrotate.timer" "$SYSTEMD_UNIT_DIR/vpn-logrotate.service"
     rm -f "$VPN_LOGROTATE_CONFIG_DIR/logrotate.conf" "$VPN_LOGROTATE_STATE_DIR/logrotate.status" "$VPN_LOGROTATE_STATE_DIR/logrotate.status.tmp"
-    rm -f "$VPN_LOG_DIR"/api.log{,.1,.2,.1.gz,.2.gz} "$VPN_LOG_DIR"/watchdog-service.log{,.1,.2,.1.gz,.2.gz}
+    rm -f "$VPN_LOG_DIR"/api.log{,.1,.2,.1.gz,.2.gz} "$VPN_LOG_DIR"/watchdog-service.log{,.1,.2,.1.gz,.2.gz} "$VPN_LOG_DIR"/dhcp-service.log{,.1,.2,.1.gz,.2.gz}
     rmdir "$VPN_LOG_DIR" "$VPN_LOGROTATE_CONFIG_DIR" "$VPN_LOGROTATE_STATE_DIR" 2>/dev/null || true
 }
 
@@ -429,6 +430,36 @@ EOF
     echo -e "${GREEN}[✔] Service 'vpn-api.service' (Port 6155) berhasil diaktifkan & berjalan otomatis di background.${NC}"
 }
 
+# Function: Setup DHCPInform Route Push Systemd Service
+setup_dhcp_service() {
+    local target_dir="$1"
+    echo -e "\n${YELLOW}[*] Menyiapkan Systemd Service DHCPInform Route Push (vpn-dhcp.service)...${NC}"
+
+    cat <<EOF > "$SYSTEMD_UNIT_DIR/vpn-dhcp.service"
+[Unit]
+Description=VPN DHCPInform Static Route Push Responder (Option 121/249)
+After=network.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=$target_dir
+ExecStart="$CLI_LINK" dhcp
+Restart=always
+RestartSec=5
+StandardOutput=append:$VPN_LOG_DIR/dhcp-service.log
+StandardError=inherit
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable vpn-dhcp.service
+    systemctl restart vpn-dhcp.service
+    echo -e "${GREEN}[✔] Service 'vpn-dhcp.service' (DHCPInform Option 121/249) berhasil diaktifkan & berjalan otomatis di background.${NC}"
+}
+
 # Function: Interactive Installation Wizard
 run_installation() {
     show_banner
@@ -484,6 +515,7 @@ run_installation() {
     setup_cli "$INSTALL_DIR"
     setup_watchdog_service "$INSTALL_DIR"
     setup_api_service "$INSTALL_DIR"
+    setup_dhcp_service "$INSTALL_DIR"
     enable_log_rotation
 
     echo -e "\n${GREEN}${BOLD}=================================================================${NC}"
@@ -517,6 +549,7 @@ rebuild_containers() {
     setup_cli "$target_dir"
     setup_watchdog_service "$target_dir"
     setup_api_service "$target_dir"
+    setup_dhcp_service "$target_dir"
     enable_log_rotation
     echo -e "${GREEN}[✔] Rebuild selesai! Container, Watchdog & API telah diperbarui dan berjalan otomatis di background.${NC}"
 }
@@ -547,6 +580,9 @@ uninstall_vpn() {
         systemctl stop vpn-watchdog.service 2>/dev/null || true
         systemctl disable vpn-watchdog.service 2>/dev/null || true
         rm -f "$SYSTEMD_UNIT_DIR/vpn-watchdog.service"
+        systemctl stop vpn-dhcp.service 2>/dev/null || true
+        systemctl disable vpn-dhcp.service 2>/dev/null || true
+        rm -f "$SYSTEMD_UNIT_DIR/vpn-dhcp.service"
         rm -f "$WATCHDOG_LOG_LINK"
         systemctl daemon-reload 2>/dev/null || true
 
